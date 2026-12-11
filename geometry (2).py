@@ -1,12 +1,14 @@
 """
-Parametric 3D Aircraft Geometry Kernel, NACA 4-Digit Airfoils & STL CAD Export.
+Parametric 3D Aircraft Geometry Kernel, Multi-Station Sculpting, NACA Airfoils,
+JSON Preset Save/Load & Binary STL CAD Export.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import struct
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import List, Tuple
 
@@ -73,18 +75,21 @@ def naca4_camber_slope(code: str, x_norm: np.ndarray) -> np.ndarray:
 
 
 # =============================================================================
-# Parametric Aircraft Specifications
+# Parametric Aircraft Specifications (incl. Multi-Station Fuselage Sculpting)
 # =============================================================================
 @dataclass
 class FuselageSpec:
-    length_m: float = 14.5
-    max_width_m: float = 1.85
-    max_height_m: float = 1.95
-    nose_fraction: float = 0.26
-    tail_fraction: float = 0.34
-    nose_droop_m: float = 0.22
-    tail_upsweep_m: float = 0.38
+    length_m: float = 14.2
+    max_width_m: float = 1.78
+    max_height_m: float = 1.88
+    nose_fraction: float = 0.25
+    tail_fraction: float = 0.35
+    nose_droop_m: float = 0.20
+    tail_upsweep_m: float = 0.36
     superellipse_n: float = 2.2
+    # Freeform multi-station sculpting modifiers
+    cockpit_hump_m: float = 0.08     # Vertical canopy bulge around x/L = 0.22
+    mid_waist_factor: float = 1.00   # Area-rule waisting (<1.0) or cargo bulge (>1.0) at x/L = 0.52
     n_stations: int = 36
     n_circumferential: int = 32
 
@@ -160,6 +165,9 @@ class AircraftDesign:
     cg_x_m: float = 7.20
     cg_z_m: float = 0.0
     airfoil_tech_factor: float = 0.90
+    payload_mass_kg: float = 650.0
+    max_thrust_sl_n: float = 28_000.0
+    tsfc_kg_per_n_s: float = 1.85e-5
 
     @property
     def s_ref_m2(self) -> float:
@@ -187,6 +195,8 @@ def default_business_jet() -> AircraftDesign:
             nose_droop_m=0.20,
             tail_upsweep_m=0.36,
             superellipse_n=2.2,
+            cockpit_hump_m=0.08,
+            mid_waist_factor=1.00,
         ),
         main_wing=WingSpec(
             name="MainWing",
@@ -251,6 +261,34 @@ def default_business_jet() -> AircraftDesign:
         cg_x_m=7.20,
         cg_z_m=-0.10,
         airfoil_tech_factor=0.91,
+        payload_mass_kg=650.0,
+        max_thrust_sl_n=28_000.0,
+        tsfc_kg_per_n_s=1.85e-5,
+    )
+
+
+def save_design_json(design: AircraftDesign, filepath: Path) -> None:
+    """Save complete aircraft design to a portable JSON preset file."""
+    filepath.parent.mkdir(parents=True, exist_ok=True)
+    filepath.write_text(json.dumps(asdict(design), indent=2), encoding="utf-8")
+
+
+def load_design_json(filepath: Path) -> AircraftDesign:
+    """Load an aircraft design from a JSON preset file."""
+    raw = json.loads(filepath.read_text(encoding="utf-8"))
+    return AircraftDesign(
+        name=raw["name"],
+        fuselage=FuselageSpec(**raw["fuselage"]),
+        main_wing=WingSpec(**raw["main_wing"]),
+        h_tail=WingSpec(**raw["h_tail"]),
+        v_tail=WingSpec(**raw["v_tail"]),
+        nacelles=[NacelleSpec(**n) for n in raw.get("nacelles", [])],
+        cg_x_m=raw.get("cg_x_m", 7.20),
+        cg_z_m=raw.get("cg_z_m", -0.10),
+        airfoil_tech_factor=raw.get("airfoil_tech_factor", 0.90),
+        payload_mass_kg=raw.get("payload_mass_kg", 650.0),
+        max_thrust_sl_n=raw.get("max_thrust_sl_n", 28_000.0),
+        tsfc_kg_per_n_s=raw.get("tsfc_kg_per_n_s", 1.85e-5),
     )
 
 
@@ -264,6 +302,18 @@ class SurfaceMesh:
     Y: np.ndarray
     Z: np.ndarray
     wetted_area_m2: float
+
+
+def compute_fuselage_volume_m3(mesh: SurfaceMesh) -> float:
+    """Compute enclosed fuselage volume [m^3] by integrating station cross-section areas."""
+    nu, _ = mesh.X.shape
+    x_stations = mesh.X[:, 0]
+    areas = np.zeros(nu)
+    for i in range(nu):
+        y = mesh.Y[i, :]
+        z = mesh.Z[i, :]
+        areas[i] = 0.5 * abs(float(np.dot(y, np.roll(z, -1)) - np.dot(z, np.roll(y, -1))))
+    return float(np.trapezoid(areas, x_stations)) if hasattr(np, "trapezoid") else float(np.trapz(areas, x_stations))
 
 
 def compute_structured_surface_area(X: np.ndarray, Y: np.ndarray, Z: np.ndarray) -> float:
@@ -293,6 +343,16 @@ def loft_fuselage(spec: FuselageSpec) -> SurfaceMesh:
             s = (1.0 - ui) / tf
             rx[i] = rz[i] = math.sin(0.5 * math.pi * s) ** 0.85
             z_center[i] = spec.tail_upsweep_m * ((1.0 - s) ** 1.5)
+
+        # Freeform cockpit canopy hump (Gaussian centered at x/L = 0.22)
+        hump = spec.cockpit_hump_m * math.exp(-((ui - 0.22) / 0.09) ** 2)
+        rz[i] += hump / max(0.5 * spec.max_height_m, 0.2)
+        z_center[i] += 0.35 * hump
+
+        # Freeform mid-body area-rule waisting or cargo bulge (centered at x/L = 0.52)
+        waist = 1.0 + (spec.mid_waist_factor - 1.0) * math.exp(-((ui - 0.52) / 0.16) ** 2)
+        rx[i] *= max(waist, 0.35)
+        rz[i] *= max(waist, 0.35)
 
     a = 0.5 * spec.max_width_m * rx[:, None]
     b = 0.5 * spec.max_height_m * rz[:, None]
