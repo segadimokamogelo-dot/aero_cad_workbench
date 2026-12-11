@@ -1,5 +1,6 @@
 """
-3D Vortex Lattice Method (VLM), Raymer Drag Buildup, Airflow Streamlines & Stability.
+3D Vortex Lattice Method (VLM), Raymer Drag Buildup, Strip Stall Separation,
+Control Surface Deflections / Trim, Airflow Streamlines & Stability.
 """
 
 from __future__ import annotations
@@ -26,7 +27,10 @@ class VLMPanels:
     C: np.ndarray
     M: np.ndarray
     normals: np.ndarray
-    surface_id: np.ndarray
+    chord_dirs: np.ndarray
+    surface_id: np.ndarray   # 0 = MainWing, 1 = HTail
+    is_elevator: np.ndarray  # True on trailing-edge panels of HTail
+    is_aileron: np.ndarray   # True on outboard TE panels of MainWing
     y_mid: np.ndarray
     chord_local: np.ndarray
     panel_area: np.ndarray
@@ -35,8 +39,8 @@ class VLMPanels:
 
 def build_vlm_panels(design: AircraftDesign) -> VLMPanels:
     """Discretize Main Wing and Horizontal Tail into 3D horseshoe vortex panels."""
-    A_list, B_list, C_list, M_list, N_list = [], [], [], [], []
-    sid_list, y_list, ch_list, area_list, corner_list = [], [], [], [], []
+    A_list, B_list, C_list, M_list, N_list, CD_list = [], [], [], [], [], []
+    sid_list, elev_list, ail_list, y_list, ch_list, area_list, corner_list = [], [], [], [], [], [], []
 
     for sid, spec in enumerate((design.main_wing, design.h_tail)):
         ns, nc = spec.n_span_panels, spec.n_chord_panels
@@ -50,6 +54,7 @@ def build_vlm_panels(design: AircraftDesign) -> VLMPanels:
 
             for j in range(ns):
                 e0, e1 = (eta[j + 1], eta[j]) if side == -1 else (eta[j], eta[j + 1])
+                e_mid = 0.5 * (e0 + e1)
 
                 def station(e_val: float) -> Tuple[float, float, float, float, float]:
                     c = spec.root_chord_m + (spec.tip_chord_m - spec.root_chord_m) * e_val
@@ -92,12 +97,16 @@ def build_vlm_panels(design: AircraftDesign) -> VLMPanels:
                     n_cambered = n_vec - slope * chord_dir
                     n_cambered /= max(float(np.linalg.norm(n_cambered)), 1e-12)
 
+                    is_te = (i == nc - 1)
                     A_list.append(a_pt)
                     B_list.append(b_pt)
                     C_list.append(c_pt)
                     M_list.append(m_pt)
                     N_list.append(n_cambered)
+                    CD_list.append(chord_dir)
                     sid_list.append(sid)
+                    elev_list.append(sid == 1 and is_te)
+                    ail_list.append(sid == 0 and is_te and (e_mid >= 0.55))
                     y_list.append(0.5 * (y0 + y1))
                     ch_list.append(c_mid / nc)
                     area_list.append(dy * (c_mid / nc))
@@ -105,7 +114,9 @@ def build_vlm_panels(design: AircraftDesign) -> VLMPanels:
 
     return VLMPanels(
         A=np.array(A_list), B=np.array(B_list), C=np.array(C_list), M=np.array(M_list),
-        normals=np.array(N_list), surface_id=np.array(sid_list), y_mid=np.array(y_list),
+        normals=np.array(N_list), chord_dirs=np.array(CD_list),
+        surface_id=np.array(sid_list), is_elevator=np.array(elev_list, dtype=bool),
+        is_aileron=np.array(ail_list, dtype=bool), y_mid=np.array(y_list),
         chord_local=np.array(ch_list), panel_area=np.array(area_list), corners=np.array(corner_list),
     )
 
@@ -140,16 +151,22 @@ class AeroResult:
     alpha_deg: float
     mach: float
     altitude_m: float
+    elevator_deg: float
     cl: float
     cd_total: float
     cd_induced: float
     cd_parasite: float
     cd_wave: float
+    cd_separation: float
     l_over_d: float
     cm_cg: float
+    cl_roll: float
     span_efficiency_e: float
     drag_divergence_mach: float
     reynolds_wing: float
+    cl_max_section: float
+    stalled_span_pct: float
+    stall_warning: bool
     component_cd0: Dict[str, float]
     spanwise_y: np.ndarray
     spanwise_cl: np.ndarray
@@ -211,7 +228,7 @@ def compute_parasite_drag(
 
 
 class AeroSolver:
-    """Combines 3D VLM + Raymer Component Drag Buildup + Wave Drag + Streamlines."""
+    """Combines 3D VLM + Raymer Drag Buildup + Strip Stall + Trim + Streamlines."""
 
     def __init__(self, design: AircraftDesign):
         self.design = design
@@ -221,7 +238,29 @@ class AeroSolver:
         self._V_wake = biot_savart_horseshoe(self.panels.M, self.panels.A, self.panels.B, include_bound=False)
         self._AIC = np.einsum("ijk,ik->ij", self._V_col, self.panels.normals)
 
-    def analyze(self, alpha_deg: float, mach: float, altitude_m: float) -> AeroResult:
+    def _effective_normals(self, elevator_deg: float, aileron_deg: float) -> np.ndarray:
+        normals = self.panels.normals.copy()
+        if abs(elevator_deg) > 1e-6:
+            # Positive elevator down (+delta_e) pitches nose down (increases tail lift)
+            de = math.tan(math.radians(elevator_deg))
+            mask = self.panels.is_elevator
+            normals[mask] -= de * self.panels.chord_dirs[mask]
+        if abs(aileron_deg) > 1e-6:
+            da = math.tan(math.radians(aileron_deg))
+            mask = self.panels.is_aileron
+            signs = np.sign(self.panels.y_mid[mask])[:, None]
+            normals[mask] -= (da * signs) * self.panels.chord_dirs[mask]
+        norms = np.linalg.norm(normals, axis=-1, keepdims=True)
+        return normals / np.maximum(norms, 1e-12)
+
+    def analyze(
+        self,
+        alpha_deg: float,
+        mach: float,
+        altitude_m: float,
+        elevator_deg: float = 0.0,
+        aileron_deg: float = 0.0,
+    ) -> AeroResult:
         atm = standard_atmosphere(altitude_m)
         v_inf = max(mach * atm.speed_of_sound_m_s, 1.0)
         beta = math.sqrt(max(1.0 - (min(mach, 0.85) * math.cos(math.radians(self.design.main_wing.sweep_qc_deg))) ** 2, 0.20))
@@ -230,7 +269,8 @@ class AeroSolver:
         u_inf = np.array([math.cos(a_rad), 0.0, math.sin(a_rad)])
         v_vec = v_inf * u_inf
 
-        gamma = np.linalg.solve(self._AIC, -(self.panels.normals @ v_vec)) / beta
+        eff_normals = self._effective_normals(elevator_deg, aileron_deg)
+        gamma = np.linalg.solve(self._AIC, -(eff_normals @ v_vec)) / beta
         v_local = v_vec[None, :] + np.einsum("ijk,j->ik", self._V_wake, gamma)
         forces = atm.density_kg_m3 * gamma[:, None] * np.cross(v_local, self.panels.B - self.panels.A)
 
@@ -240,50 +280,82 @@ class AeroSolver:
 
         q_inf = 0.5 * atm.density_kg_m3 * (v_inf ** 2)
         s_ref = self.design.s_ref_m2
-        cl = float(np.sum(panel_lift) / (q_inf * s_ref))
-        cd_i = float(max(0.0, np.sum(panel_drag_i) / (q_inf * s_ref)))
 
-        r_cg = np.array([self.design.cg_x_m, 0.0, self.design.cg_z_m])
-        m_y = float(np.sum(np.cross(self.panels.M - r_cg[None, :], forces)[:, 1]))
-        cm_cg = m_y / (q_inf * s_ref * self.design.mac_m)
-
-        ar = self.design.main_wing.aspect_ratio
-        span_eff = min(max((cl ** 2) / (math.pi * ar * cd_i) if cd_i > 1e-6 else 1.0, 0.3), 1.05)
-
+        # Strip-wise stall & viscous separation check on Main Wing
         cd0, breakdown, re_wing = compute_parasite_drag(self.design, self.meshes, mach, altitude_m)
-        cos_sw = math.cos(math.radians(self.design.main_wing.sweep_qc_deg))
         tc = self.design.main_wing.thickness_to_chord
-        m_dd = self.design.airfoil_tech_factor / cos_sw - tc / (cos_sw ** 2) - abs(cl) / (10.0 * (cos_sw ** 3))
-        cd_wave = 20.0 * ((mach - m_dd) ** 4) if mach > m_dd else 0.0
-
-        cd_total = cd0 + cd_i + cd_wave
-        l_over_d = cl / max(cd_total, 1e-6)
+        cl_max_sec = min(max(1.15 + 2.8 * tc + 0.06 * math.log10(max(re_wing / 1e6, 0.1)), 1.10), 1.75)
 
         mw_mask = self.panels.surface_id == 0
         unique_y = np.unique(np.round(self.panels.y_mid[mw_mask], 5))
         span_cl = np.zeros_like(unique_y)
+        stalled_strips = 0
+        lift_reduction = 0.0
+        cd_sep = 0.0
+
         for idx, yk in enumerate(unique_y):
             m = mw_mask & (np.abs(self.panels.y_mid - yk) < 1e-4)
-            span_cl[idx] = float(np.sum(panel_lift[m])) / (q_inf * max(float(np.sum(self.panels.panel_area[m])), 1e-6))
+            strip_area = max(float(np.sum(self.panels.panel_area[m])), 1e-6)
+            cl_raw = float(np.sum(panel_lift[m])) / (q_inf * strip_area)
+            if abs(cl_raw) > cl_max_sec:
+                stalled_strips += 1
+                excess = abs(cl_raw) - cl_max_sec
+                # Post-stall lift roll-off + separation drag penalty
+                cl_eff = math.copysign(cl_max_sec - 0.35 * excess, cl_raw)
+                lift_reduction += (cl_raw - cl_eff) * strip_area
+                cd_sep += 0.28 * (excess ** 2) * (strip_area / s_ref)
+                span_cl[idx] = cl_eff
+            else:
+                span_cl[idx] = cl_raw
+
+        stalled_pct = 100.0 * stalled_strips / max(len(unique_y), 1)
+        cl = float(np.sum(panel_lift) / (q_inf * s_ref)) - (lift_reduction / s_ref)
+        cd_i = float(max(0.0, np.sum(panel_drag_i) / (q_inf * s_ref)))
+
+        r_cg = np.array([self.design.cg_x_m, 0.0, self.design.cg_z_m])
+        moments = np.cross(self.panels.M - r_cg[None, :], forces)
+        cm_cg = float(np.sum(moments[:, 1])) / (q_inf * s_ref * self.design.mac_m)
+        cl_roll = float(np.sum(moments[:, 0])) / (q_inf * s_ref * self.design.span_m)
+
+        ar = self.design.main_wing.aspect_ratio
+        span_eff = min(max((cl ** 2) / (math.pi * ar * cd_i) if cd_i > 1e-6 else 1.0, 0.3), 1.05)
+
+        cos_sw = math.cos(math.radians(self.design.main_wing.sweep_qc_deg))
+        m_dd = self.design.airfoil_tech_factor / cos_sw - tc / (cos_sw ** 2) - abs(cl) / (10.0 * (cos_sw ** 3))
+        cd_wave = 20.0 * ((mach - m_dd) ** 4) if mach > m_dd else 0.0
+
+        cd_total = cd0 + cd_i + cd_wave + cd_sep
+        l_over_d = cl / max(cd_total, 1e-6)
 
         return AeroResult(
-            alpha_deg=alpha_deg, mach=mach, altitude_m=altitude_m, cl=cl,
-            cd_total=cd_total, cd_induced=cd_i, cd_parasite=cd0, cd_wave=cd_wave,
-            l_over_d=l_over_d, cm_cg=cm_cg, span_efficiency_e=span_eff,
-            drag_divergence_mach=m_dd, reynolds_wing=re_wing, component_cd0=breakdown,
+            alpha_deg=alpha_deg, mach=mach, altitude_m=altitude_m, elevator_deg=elevator_deg,
+            cl=cl, cd_total=cd_total, cd_induced=cd_i, cd_parasite=cd0, cd_wave=cd_wave,
+            cd_separation=cd_sep, l_over_d=l_over_d, cm_cg=cm_cg, cl_roll=cl_roll,
+            span_efficiency_e=span_eff, drag_divergence_mach=m_dd, reynolds_wing=re_wing,
+            cl_max_section=cl_max_sec, stalled_span_pct=stalled_pct,
+            stall_warning=(stalled_strips > 0), component_cd0=breakdown,
             spanwise_y=unique_y, spanwise_cl=span_cl,
             panel_delta_cp=(2.0 * gamma) / (v_inf * np.maximum(self.panels.chord_local, 1e-6)),
             gamma=gamma,
         )
 
+    def find_trim_elevator(self, alpha_deg: float, mach: float, altitude_m: float) -> float:
+        """Solve for elevator deflection [deg] that trims CM_cg = 0."""
+        r0 = self.analyze(alpha_deg, mach, altitude_m, elevator_deg=0.0)
+        r5 = self.analyze(alpha_deg, mach, altitude_m, elevator_deg=5.0)
+        cm_de = (r5.cm_cg - r0.cm_cg) / 5.0
+        if abs(cm_de) < 1e-6:
+            return 0.0
+        return float(np.clip(-r0.cm_cg / cm_de, -25.0, 25.0))
+
     def compute_streamlines(
         self, alpha_deg: float, mach: float, altitude_m: float,
-        n_lines: int = 14, n_steps: int = 36, step_len: float = 0.40,
+        elevator_deg: float = 0.0, n_lines: int = 14, n_steps: int = 34, step_len: float = 0.40,
     ) -> np.ndarray:
         """Integrate 3D airflow streamlines around the aircraft using RK2."""
         atm = standard_atmosphere(altitude_m)
         v_inf = max(mach * atm.speed_of_sound_m_s, 1.0)
-        res = self.analyze(alpha_deg, mach, altitude_m)
+        res = self.analyze(alpha_deg, mach, altitude_m, elevator_deg=elevator_deg)
         a_rad = math.radians(alpha_deg)
         v_vec = v_inf * np.array([math.cos(a_rad), 0.0, math.sin(a_rad)])
 
